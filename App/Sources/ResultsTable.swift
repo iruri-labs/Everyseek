@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import Quartz
 import IndexCore
 import UniformTypeIdentifiers
 
@@ -9,10 +10,15 @@ struct ResultsTable: NSViewRepresentable {
     var onSelect: (FileRecord?) -> Void
     var onActivate: (FileRecord) -> Void
 
+    var onLoadMore: (UInt64) -> Void
+    var onRename: (FileRecord) -> Void
+    var onError: (String) -> Void
+
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
     func makeNSView(context: Context) -> NSScrollView {
-        let table = NSTableView()
+        let table = ResultList()
+        table.actions = context.coordinator
         for (key, title, width) in [("name","Name",260),("path","Path",380),("size","Size",90),("kind","Kind",130),("mtime","Date Modified",160)] {
             let col = NSTableColumn(identifier: .init(key))
             col.title = title; col.width = CGFloat(width)
@@ -58,39 +64,105 @@ struct ResultsTable: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: NSScrollView, context: Context) {
-        let coord = context.coordinator
-        let table = nsView.documentView as? NSTableView
-        // Pin selection to the FILE, not the row index. A live-index refresh replaces
-        // `results` ~constantly (FSEvents fires for any file change anywhere), and a
-        // plain reloadData drops or visually shifts the highlight out from under the
-        // user's click. Capture the selected record's stable store id from the OLD
-        // rows, reload, then re-select that same id in the NEW rows (gone only if the
-        // file dropped out of the result window).
-        let selectedID: UInt64? = {
-            guard let t = table, t.selectedRow >= 0, t.selectedRow < coord.parent.rows.count else { return nil }
-            return coord.parent.rows[t.selectedRow].id
-        }()
-        coord.parent = self
-        // Suppress the selection callback across reload+reselect: reloadData clears the
-        // selection (a spurious "nothing selected") and the reselect below re-sets the
-        // SAME file — neither is a user action, and firing onSelect here would mutate
-        // published model state mid-view-update. Genuine clicks happen outside this.
-        coord.suppressSelectionCallback = true
-        defer { coord.suppressSelectionCallback = false }
-        table?.reloadData()
-        if let id = selectedID, let t = table,
-           let row = rows.firstIndex(where: { $0.id == id }) {
-            t.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
-        }
+        context.coordinator.update(self)
     }
 
     @MainActor
-    final class Coordinator: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSMenuDelegate {
+    final class Coordinator: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSMenuDelegate, NSTextFieldDelegate {
         var parent: ResultsTable
-        weak var table: NSTableView?
+        weak var table: ResultList?
         weak var openWithMenu: NSMenu?
+        private var deferredUpdate: ResultsTable?
+        private var editing: FileRecord?
+        private var renamedSelection: FileRecord?
         var suppressSelectionCallback = false
         init(_ p: ResultsTable) { parent = p }
+
+        var selected: FileRecord? {
+            guard let table, parent.rows.indices.contains(table.selectedRow) else { return nil }
+            let row = parent.rows[table.selectedRow]
+            if let renamedSelection, renamedSelection.id == row.id { return renamedSelection }
+            return row
+        }
+
+        func update(_ value: ResultsTable) {
+            guard editing == nil else { deferredUpdate = value; return }
+            let old = parent.rows
+            let id = selected?.id
+            parent = value
+            guard old != value.rows, let table else { return }
+            if value.rows.count > old.count && value.rows.starts(with: old) {
+                table.insertRows(at: IndexSet(integersIn: old.count..<value.rows.count), withAnimation: [])
+                return
+            }
+            suppressSelectionCallback = true
+            table.reloadData()
+            if let id {
+                var row = parent.rows.firstIndex(where: { $0.id == id })
+                if row == nil, let renamedSelection, renamedSelection.id == id {
+                    row = parent.rows.firstIndex(where: { $0.path == renamedSelection.path })
+                    self.renamedSelection = nil
+                }
+                if let row { table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false) }
+            }
+            suppressSelectionCallback = false
+            if selected?.id != id {
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.parent.onSelect(self.selected)
+                }
+            }
+            table.refreshPreview()
+        }
+
+        func beginRename() {
+            guard let table, let record = selected, record.path != "/", editing == nil else { return }
+            let column = table.column(withIdentifier: .init("name"))
+            guard column >= 0, let cell = table.view(atColumn: column, row: table.selectedRow, makeIfNecessary: true) as? NSTableCellView,
+                  let field = cell.textField else { return }
+            editing = record
+            field.delegate = self
+            field.isEditable = true
+            field.selectText(nil)
+            let stem = record.isDir ? record.name : (record.name as NSString).deletingPathExtension
+            field.currentEditor()?.selectedRange = NSRange(location: 0, length: (stem as NSString).length)
+        }
+
+        func control(_ control: NSControl, textView: NSTextView, doCommandBy command: Selector) -> Bool {
+            guard editing != nil, let field = control as? NSTextField else { return false }
+            let commit = command == #selector(NSResponder.insertNewline(_:))
+            guard commit || command == #selector(NSResponder.cancelOperation(_:)) else { return false }
+            finishRename(field, proposed: commit ? textView.string : nil, restoreFocus: true)
+            return true
+        }
+
+        func controlTextDidEndEditing(_ notification: Notification) {
+            guard let field = notification.object as? NSTextField else { return }
+            finishRename(field, proposed: nil, restoreFocus: false)
+        }
+
+        private func finishRename(_ field: NSTextField, proposed: String?, restoreFocus: Bool) {
+            guard let record = editing else { return }
+            editing = nil
+            field.delegate = nil
+            if restoreFocus { table?.window?.makeFirstResponder(table) }
+            field.isEditable = false
+            field.isSelectable = false
+            field.stringValue = record.name
+            if let proposed {
+                do {
+                    try ResultActions.rename(record, to: proposed)
+                    field.stringValue = proposed
+                    let renamed = record.renamed(to: proposed)
+                    renamedSelection = renamed
+                    parent.onRename(renamed)
+                } catch { parent.onError(error.localizedDescription) }
+            }
+            if let value = deferredUpdate {
+                deferredUpdate = nil
+                update(value)
+            }
+        }
 
         func numberOfRows(in tableView: NSTableView) -> Int { parent.rows.count }
 
@@ -99,7 +171,11 @@ struct ResultsTable: NSViewRepresentable {
         func tableViewSelectionDidChange(_ notification: Notification) {
             guard !suppressSelectionCallback, let t = table else { return }
             let r = t.selectedRow
-            parent.onSelect(r >= 0 && r < parent.rows.count ? parent.rows[r] : nil)
+            if r < 0 || !parent.rows.indices.contains(r) || parent.rows[r].id != renamedSelection?.id {
+                renamedSelection = nil
+            }
+            t.refreshPreview()
+            parent.onSelect(selected)
         }
 
         func tableView(_ t: NSTableView, viewFor col: NSTableColumn?, row: Int) -> NSView? {
@@ -107,6 +183,9 @@ struct ResultsTable: NSViewRepresentable {
             let key = col?.identifier.rawValue
             // Name column carries the file-type icon; everything else is text-only.
             if key == "name" {
+                if row >= parent.rows.count - 12 {
+                    Task { @MainActor [weak self] in self?.parent.onLoadMore(rec.id) }
+                }
                 let cell = nameCell(t)
                 cell.textField?.stringValue = rec.name
                 cell.imageView?.image = FileIcons.icon(ext: Self.ext(rec.name), isDir: rec.isDir)
@@ -260,5 +339,69 @@ struct ResultsTable: NSViewRepresentable {
         }
 
         static let df: DateFormatter = { let f = DateFormatter(); f.dateStyle = .medium; f.timeStyle = .short; return f }()
+    }
+}
+
+@MainActor
+final class ResultList: NSTableView, @preconcurrency QLPreviewPanelDataSource, @preconcurrency QLPreviewPanelDelegate {
+    weak var actions: ResultsTable.Coordinator?
+    private weak var preview: QLPreviewPanel?
+
+    override func keyDown(with event: NSEvent) {
+        let modifiers = event.modifierFlags.intersection([.shift, .control, .option, .command])
+        guard actions?.selected != nil else { super.keyDown(with: event); return }
+        switch (event.keyCode, modifiers) {
+        case (49, []):
+            if let panel = preview, panel.isVisible { panel.orderOut(nil) }
+            else { QLPreviewPanel.shared()?.makeKeyAndOrderFront(nil) }
+        case (36, []), (76, []): actions?.beginRename()
+        case (_, .control) where event.charactersIgnoringModifiers?.lowercased() == "c":
+            copy(nil)
+        default: super.keyDown(with: event)
+        }
+    }
+
+    @objc func copy(_ sender: Any?) {
+        if let record = actions?.selected { ResultActions.copyFile(record) }
+    }
+
+    override func acceptsPreviewPanelControl(_ panel: QLPreviewPanel!) -> Bool { true }
+
+    override func beginPreviewPanelControl(_ panel: QLPreviewPanel!) {
+        MainActor.assumeIsolated {
+            preview = panel
+            panel.dataSource = self
+            panel.delegate = self
+        }
+    }
+
+    override func endPreviewPanelControl(_ panel: QLPreviewPanel!) {
+        MainActor.assumeIsolated {
+            panel.dataSource = nil
+            panel.delegate = nil
+            preview = nil
+        }
+    }
+
+    func refreshPreview() {
+        guard let preview, preview.isVisible else { return }
+        if actions?.selected == nil { preview.orderOut(nil) }
+        else { preview.reloadData() }
+    }
+
+    func numberOfPreviewItems(in panel: QLPreviewPanel!) -> Int { actions?.selected == nil ? 0 : 1 }
+
+    func previewPanel(_ panel: QLPreviewPanel!, previewItemAt index: Int) -> QLPreviewItem! {
+        actions?.selected.map { NSURL(fileURLWithPath: $0.path) }
+    }
+
+    func previewPanel(_ panel: QLPreviewPanel!, handle event: NSEvent!) -> Bool {
+        guard event.type == .keyDown else { return false }
+        switch event.keyCode {
+        case 49: panel.orderOut(nil)
+        case 125, 126: super.keyDown(with: event)
+        default: return false
+        }
+        return true
     }
 }

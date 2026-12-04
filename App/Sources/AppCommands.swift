@@ -37,7 +37,7 @@ struct AppCommands: Commands {
                 .keyboardShortcut("r", modifiers: [.command, .shift])
                 .disabled(model.selected == nil)
             Divider()
-            Button("Export Results…") { ResultActions.exportResults(model.results) }
+            Button("Export Results…") { model.exportResults() }
                 .keyboardShortcut("e", modifiers: [.command, .shift])
                 .disabled(model.results.isEmpty)
             Button(model.scanning ? "Rebuilding Index…" : "Rebuild Index") { model.rebuildIndex() }

@@ -4,6 +4,12 @@ All notable changes to Everyseek are recorded here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html) (`MAJOR.MINOR.PATCH`).
 
+## 0.4.10 — 2026-12-04
+
+- Search the saved index on launch and reconcile individual folder exclusions within the affected subtree.
+- Load result rows as you scroll, reuse the search connection, and let the index worker sleep between changes and retries.
+- Press Space to preview a selected file, Return to rename it, or Control-C to copy it. Return selects the filename stem for editing and keeps the extension intact by default.
+
 ## 0.4.9 — 2026-09-19
 
 - Clarify the distribution's license boundary by authorship: all copyrightable Everyseek additions and modifications owned by Irurilabs Corp. use Everyseek License 1.0, including work made before this release.

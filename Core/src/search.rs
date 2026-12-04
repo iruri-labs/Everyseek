@@ -1,15 +1,9 @@
-use crate::{
-    db::{self, Result},
-    text,
-};
+use crate::{db::Result, text};
 use rusqlite::{functions::FunctionFlags, params};
 use serde::{Deserialize, Serialize};
-use std::{
-    path::Path,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
 };
 
 #[derive(Clone, Debug, Deserialize)]
@@ -57,9 +51,12 @@ pub struct Page {
     pub has_more: bool,
 }
 
-pub fn search(path: &Path, query: Query, cancellation: Arc<AtomicU64>) -> Result<Page> {
-    let db = db::open(path, true)?;
-    let generation = cancellation.load(Ordering::Relaxed);
+pub fn search(
+    db: &rusqlite::Connection,
+    query: Query,
+    cancellation: Arc<AtomicU64>,
+    generation: u64,
+) -> Result<Page> {
     let cancel = cancellation.clone();
     db.progress_handler(
         1000,
@@ -138,7 +135,9 @@ pub fn search(path: &Path, query: Query, cancellation: Arc<AtomicU64>) -> Result
             ORDER BY {sort},f.id {order} LIMIT ?2 OFFSET ?3"
         )
     };
-    let limit = query.limit.clamp(1, 10_000);
+    // Scrolling fetches small pages. Explicit export and refreshing an already
+    // visible window must also support the full maximum exposed in Settings.
+    let limit = query.limit.clamp(1, 100_000);
     let mut stmt = db.prepare(&sql)?;
     let rows = stmt.query_map(
         params![

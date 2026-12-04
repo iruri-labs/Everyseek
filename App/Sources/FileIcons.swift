@@ -6,13 +6,18 @@ import UniformTypeIdentifiers
 // NSWorkspace / re-resolving UTTypes per row. icon(for: UTType) resolves from the
 // type registry (no disk I/O), so this stays cheap even while scrolling fast.
 // Called only from the table delegate (main thread) — no locking needed.
+@MainActor
 enum FileIcons {
-    // Called from the table delegate (main thread), but a plain static var trips
-    // Swift 6 strict-concurrency. The lock makes the caches correct from any
-    // thread; nonisolated(unsafe) tells the compiler the lock is the guarantee.
-    private static let lock = NSLock()
-    nonisolated(unsafe) private static var iconCache: [String: NSImage] = [:]
-    nonisolated(unsafe) private static var kindCache: [String: String] = [:]
+    private static let iconCache: NSCache<NSString, NSImage> = {
+        let cache = NSCache<NSString, NSImage>()
+        cache.countLimit = 128
+        return cache
+    }()
+    private static let kindCache: NSCache<NSString, NSString> = {
+        let cache = NSCache<NSString, NSString>()
+        cache.countLimit = 256
+        return cache
+    }()
 
     // One cache slot per kind: all directories share "\0dir"; files key on their
     // lowercased extension (extensionless files share "").
@@ -26,24 +31,22 @@ enum FileIcons {
 
     static func icon(ext: String, isDir: Bool) -> NSImage {
         let k = key(ext: ext, isDir: isDir)
-        lock.lock(); defer { lock.unlock() }
-        if let img = iconCache[k] { return img }
+        if let img = iconCache.object(forKey: k as NSString) { return img }
         let img = NSWorkspace.shared.icon(for: utType(ext: ext, isDir: isDir))
         img.size = NSSize(width: 16, height: 16)
-        iconCache[k] = img
+        iconCache.setObject(img, forKey: k as NSString)
         return img
     }
 
     static func kind(ext: String, isDir: Bool) -> String {
         let k = key(ext: ext, isDir: isDir)
-        lock.lock(); defer { lock.unlock() }
-        if let s = kindCache[k] { return s }
+        if let s = kindCache.object(forKey: k as NSString) { return s as String }
         let s: String
         if isDir { s = "Folder" }
         else if ext.isEmpty { s = "File" }
         else if let d = UTType(filenameExtension: ext)?.localizedDescription { s = d }
         else { s = ext.uppercased() + " File" }
-        kindCache[k] = s
+        kindCache.setObject(s as NSString, forKey: k as NSString)
         return s
     }
 }

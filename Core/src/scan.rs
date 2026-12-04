@@ -409,3 +409,104 @@ fn ensure_root_if_configured(db: &Connection, path: &str, config: &Config) -> Re
     }
     Ok(())
 }
+
+// Follow the existing parent/name index. For non-ASCII components compare the
+// original spellings within this parent so NFC rules also match NFD paths.
+fn indexed_children(db: &Connection, parent: i64, name: &str) -> Result<Vec<(i64, String)>> {
+    if name.is_ascii() {
+        return Ok(db
+            .query_row(
+                "SELECT id,name FROM files WHERE parent=? AND name=?",
+                params![parent, name],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+            .into_iter()
+            .collect());
+    }
+    let mut stmt = db.prepare_cached("SELECT id,name FROM files WHERE parent=?")?;
+    let mut rows = stmt.query([parent])?;
+    let mut children = Vec::new();
+    while let Some(row) = rows.next()? {
+        let actual: String = row.get(1)?;
+        if text::canonical(&actual) == text::canonical(name) {
+            children.push((row.get(0)?, actual));
+        }
+    }
+    Ok(children)
+}
+
+pub fn apply_prefix_changes(db: &Connection, old: &Config, new: &Config) -> Result<(usize, usize)> {
+    let mut added = 0;
+    let mut removed = 0;
+    for (excluding, paths, other) in [
+        (true, &new.rules.path_prefixes, &old.rules.path_prefixes),
+        (false, &old.rules.path_prefixes, &new.rules.path_prefixes),
+    ] {
+        for path in paths.iter().filter(|p| !other.contains(p)) {
+            for root in &new.roots {
+                if crate::config::within(root, path) {
+                    if excluding {
+                        removed += -missing(db, root)?.delta as usize;
+                    } else if !new.excluded_path(root) {
+                        added += usize::from(ensure_root(db, root)?);
+                        db::queue(db, root, true)?;
+                    }
+                    continue;
+                }
+                if !crate::config::within(path, root) || (!excluding && new.excluded_path(path)) {
+                    continue;
+                }
+                let Some(id) = db
+                    .query_row("SELECT id FROM dirs WHERE path=?", [root], |r| {
+                        r.get::<_, i64>(0)
+                    })
+                    .optional()?
+                else {
+                    continue;
+                };
+                let canonical_root = text::canonical(root);
+                let relative = Path::new(path).strip_prefix(Path::new(canonical_root.as_ref()))?;
+                let mut parents = vec![(id, root.clone())];
+                let mut parts = relative.iter().peekable();
+                while let Some(part) = parts.next() {
+                    let Some(name) = part.to_str() else { break };
+                    let mut next = Vec::new();
+                    for (parent, actual_path) in parents.drain(..) {
+                        let children = indexed_children(db, parent, name)?;
+                        if !excluding && (children.is_empty() || parts.peek().is_none()) {
+                            db::queue(db, &actual_path, false)?;
+                        }
+                        for (id, actual) in children {
+                            if excluding && parts.peek().is_none() {
+                                removed += db::delete_tree(db, id)?;
+                            } else {
+                                next.push((id, join(&actual_path, &actual)));
+                            }
+                        }
+                    }
+                    parents = next;
+                }
+                if excluding {
+                    db::clear_jobs_below(db, path)?;
+                }
+            }
+        }
+    }
+    // Recheck an inaccessible ancestor whose previously failing child is now excluded.
+    let failures = db
+        .prepare("SELECT path FROM scan_errors")?
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for failed in failures {
+        if new
+            .rules
+            .path_prefixes
+            .iter()
+            .any(|p| !old.rules.path_prefixes.contains(p) && crate::config::within(p, &failed))
+        {
+            db.execute("UPDATE pending_dirs SET retry_at=0 WHERE path=?", [failed])?;
+        }
+    }
+    Ok((added, removed))
+}

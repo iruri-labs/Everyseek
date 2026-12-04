@@ -19,6 +19,25 @@ enum ResultActions {
     static func copyName(_ rec: FileRecord) {
         NSPasteboard.general.clearContents(); NSPasteboard.general.setString(rec.name, forType: .string)
     }
+    static func copyFile(_ rec: FileRecord) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.writeObjects([NSURL(fileURLWithPath: rec.path)])
+    }
+
+    static func rename(_ rec: FileRecord, to name: String) throws {
+        guard !name.isEmpty, name != ".", name != "..", !name.contains("/"),
+              !name.utf8.contains(0), rec.path != "/" else {
+            throw CoreError(message: "Choose a valid file name.")
+        }
+        let source = URL(fileURLWithPath: rec.path)
+        let destination = source.deletingLastPathComponent().appendingPathComponent(name)
+        guard !rec.name.utf8.elementsEqual(name.utf8) else { return }
+        guard renamex_np(source.path, destination.path, UInt32(RENAME_EXCL)) == 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno),
+                          userInfo: [NSFilePathErrorKey: destination.path])
+        }
+    }
+
     static func trash(_ rec: FileRecord) {
         try? FileManager.default.trashItem(at: URL(fileURLWithPath: rec.path), resultingItemURL: nil)
     }

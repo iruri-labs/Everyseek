@@ -53,7 +53,8 @@ struct Message {
 // independent read-only WAL snapshots and never waits behind a filesystem scan.
 pub struct Engine {
     path: PathBuf,
-    sender: mpsc::Sender<Message>,
+    reader: Mutex<Option<Connection>>,
+    sender: Option<mpsc::Sender<Message>>,
     status: Arc<Mutex<Status>>,
     cancellation: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
@@ -110,7 +111,8 @@ impl Engine {
             .spawn(move || worker(db, receiver, s, stopping, config))?;
         Ok(Self {
             path,
-            sender,
+            reader: Mutex::new(None),
+            sender: Some(sender),
             status,
             cancellation,
             stop,
@@ -128,7 +130,16 @@ impl Engine {
         self.cancellation.fetch_add(1, Ordering::Relaxed);
     }
     pub fn search(&self, query: Query) -> Result<Page> {
-        search::search(&self.path, query, self.cancellation.clone())
+        let generation = self.cancellation.load(Ordering::Relaxed);
+        let mut slot = self.reader.lock().unwrap_or_else(|p| p.into_inner());
+        if self.cancellation.load(Ordering::Relaxed) != generation {
+            return Err("Search cancelled".into());
+        }
+        let db = match slot.as_ref() {
+            Some(db) => db,
+            None => slot.insert(db::open(&self.path, true)?),
+        };
+        search::search(db, query, self.cancellation.clone(), generation)
     }
     fn unavailable_folders(&self) -> Result<Vec<UnavailableFolder>> {
         let db = db::open(&self.path, true)?;
@@ -159,6 +170,8 @@ impl Engine {
             Some("configure" | "events" | "retry" | "checkpoint") => {
                 let (tx, rx) = mpsc::channel();
                 self.sender
+                    .as_ref()
+                    .ok_or("Index worker has stopped")?
                     .send(Message { request, reply: tx })
                     .map_err(|_| "Index worker has stopped")?;
                 rx.recv().map_err(|_| "Index worker has stopped")?
@@ -171,6 +184,8 @@ impl Drop for Engine {
     fn drop(&mut self) {
         self.cancel_search();
         self.stop.store(true, Ordering::Relaxed);
+        // Disconnect the sender so an idle worker wakes immediately.
+        self.sender.take();
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
         }
@@ -210,11 +225,33 @@ fn command(db: &mut Connection, request: Value, config: &mut Option<Config>) -> 
             new.validate()?;
             let rebuild = request["rebuild"].as_bool().unwrap_or(false);
             let changed = config.as_ref() != Some(&new);
+            if !changed && !rebuild {
+                return Ok(json!({"ok":true,"changed":false}));
+            }
             let first = config.is_none();
             let tx = db.transaction()?;
             let mut removed = 0;
             let mut added = 0;
-            if changed || rebuild {
+            let previous = config.as_ref();
+            let prefix_only = previous.filter(|old| {
+                let mut rules = old.rules.clone();
+                rules.path_prefixes.clone_from(&new.rules.path_prefixes);
+                !rebuild && old.roots == new.roots && rules == new.rules
+            });
+            if let Some(old) = prefix_only {
+                (added, removed) = scan::apply_prefix_changes(&tx, old, &new)?;
+            } else {
+                eprintln!(
+                    "Recursive index reconciliation ({}): {} root(s)",
+                    if first {
+                        "first index"
+                    } else if rebuild {
+                        "requested rebuild"
+                    } else {
+                        "roots or global rules changed"
+                    },
+                    new.roots.len()
+                );
                 db::set_meta(&tx, "rebuilding", "1")?;
                 if rebuild {
                     tx.execute("DELETE FROM pending_dirs", [])?;
@@ -233,7 +270,7 @@ fn command(db: &mut Connection, request: Value, config: &mut Option<Config>) -> 
                 }
                 for root in &new.roots {
                     if !new.excluded_path(root) {
-                        added += i64::from(scan::ensure_root(&tx, root)?);
+                        added += usize::from(scan::ensure_root(&tx, root)?);
                     }
                     db::queue(&tx, root, true)?;
                 }
@@ -243,7 +280,7 @@ fn command(db: &mut Connection, request: Value, config: &mut Option<Config>) -> 
                 db::set_meta(&tx, "inbox_cursor", &baseline)?;
                 db::set_meta(&tx, "applied_cursor", &baseline)?;
             }
-            db::adjust_file_count(&tx, added - removed as i64)?;
+            db::adjust_file_count(&tx, added as i64 - removed as i64)?;
             scan::prune_excluded_failures(&tx, &new)?;
             db::set_meta(&tx, "exclusion_purge_version", "2")?;
             db::set_meta(&tx, "config", &serde_json::to_string(&new)?)?;
@@ -358,6 +395,21 @@ fn scan_batch(
     Ok(change)
 }
 
+fn handle_message(
+    db: &mut Connection,
+    message: Message,
+    state: &Mutex<Status>,
+    config: &mut Option<Config>,
+) {
+    let result = command(db, message.request, config).map_err(|e| e.to_string());
+    if result.as_ref().is_ok_and(|r| r["changed"] == true) {
+        let mut status = state.lock().unwrap_or_else(|p| p.into_inner());
+        status.revision = status.revision.wrapping_add(1);
+    }
+    let _ = refresh_status(db, state);
+    let _ = message.reply.send(result);
+}
+
 fn worker(
     mut db: Connection,
     receiver: mpsc::Receiver<Message>,
@@ -372,16 +424,7 @@ fn worker(
             let Ok(message) = receiver.try_recv() else {
                 break;
             };
-            let configured = message.request["op"] == "configure";
-            let result = command(&mut db, message.request, &mut config).map_err(|e| e.to_string());
-            if configured && result.is_ok() {
-                let mut status = state.lock().unwrap_or_else(|p| p.into_inner());
-                if result.as_ref().is_ok_and(|r| r["changed"] == true) {
-                    status.revision = status.revision.wrapping_add(1);
-                }
-            }
-            let _ = refresh_status(&db, &state);
-            let _ = message.reply.send(result);
+            handle_message(&mut db, message, &state, &mut config);
         }
         let job: Result<Option<(String, bool)>> = (|| {
             Ok(db.query_row(
@@ -434,19 +477,15 @@ fn worker(
                     .unwrap_or_else(|p| p.into_inner())
                     .current_path
                     .clear();
-                match receiver.recv_timeout(Duration::from_millis(200)) {
+                let next_retry: Option<i64> = db
+                    .query_row("SELECT min(retry_at) FROM pending_dirs", [], |r| r.get(0))
+                    .unwrap_or(Some(scan::now() + 1));
+                let wait = next_retry.map_or(Duration::from_secs(86400), |deadline| {
+                    Duration::from_secs(deadline.saturating_sub(scan::now()).max(0) as u64)
+                });
+                match receiver.recv_timeout(wait) {
                     Ok(message) => {
-                        let configured = message.request["op"] == "configure";
-                        let result = command(&mut db, message.request, &mut config)
-                            .map_err(|e| e.to_string());
-                        if configured && result.is_ok() {
-                            let mut status = state.lock().unwrap_or_else(|p| p.into_inner());
-                            if result.as_ref().is_ok_and(|r| r["changed"] == true) {
-                                status.revision = status.revision.wrapping_add(1);
-                            }
-                        }
-                        let _ = refresh_status(&db, &state);
-                        let _ = message.reply.send(result);
+                        handle_message(&mut db, message, &state, &mut config);
                     }
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     _ => {}

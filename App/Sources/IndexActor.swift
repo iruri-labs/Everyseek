@@ -67,7 +67,7 @@ actor IndexActor {
                 if Task.isCancelled { break }
             }
         }
-        let watcher = FileEvents { continuation.yield($0) }
+        let watcher = FileEvents(roots: Self.roots) { continuation.yield($0) }
         self.watcher = watcher
         lastMounts = Self.localMounts()
         do {
@@ -120,11 +120,11 @@ actor IndexActor {
     }
 
     func search(_ text: String, matchPath: Bool, caseInsensitive: Bool, wholeWord: Bool,
-                sort: QueryEngine.SortKey, ascending: Bool, limit: Int, background: Bool = false) async throws -> SearchPage {
+                sort: QueryEngine.SortKey, ascending: Bool, limit: Int, offset: Int = 0, background: Bool = false) async throws -> SearchPage {
         guard let core else { throw CoreError(message: "The index is starting.") }
         return try await Task.detached(priority: background ? .utility : .userInitiated) {
             try core.search(text, matchPath: matchPath, caseInsensitive: caseInsensitive,
-                            wholeWord: wholeWord, sort: sort, ascending: ascending, limit: limit)
+                            wholeWord: wholeWord, sort: sort, ascending: ascending, limit: limit, offset: offset)
         }.value
     }
     func cancelSearch() { core?.cancelSearch() }
@@ -157,6 +157,14 @@ actor IndexActor {
         guard let core else { return }
         try await Task.detached(priority: .utility) { try core.retry() }.value
     }
+    func reconcileParent(of path: String) async throws {
+        guard let core else { throw CoreError(message: "The index is starting.") }
+        let parent = (path as NSString).deletingLastPathComponent
+        try await Task.detached(priority: .userInitiated) {
+            try core.enqueue(paths: [parent: false], cursor: 0)
+        }.value
+    }
+
     func flush() async {
         guard let core else { return }
         do { try await Task.detached(priority: .utility) { try core.checkpoint() }.value }

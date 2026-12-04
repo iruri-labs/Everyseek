@@ -34,7 +34,9 @@ struct ContentView: View {
             ResultsTable(rows: model.results,
                          onSort: { k, a in model.setSort(k, ascending: a) },
                          onSelect: { model.selectedID = $0?.id },
-                         onActivate: { ResultActions.open($0) })
+                         onActivate: { ResultActions.open($0) },
+                         onLoadMore: model.loadMore, onRename: model.didRename,
+                         onError: { model.errorMessage = $0 })
             Divider()
             StatusBar()
         }

@@ -4,14 +4,14 @@ struct StatusBar: View {
     @EnvironmentObject var model: AppModel
     @State private var showProgress = false
     @State private var showUnavailable = false
-    private var busy: Bool { model.rebuilding || model.searching }
+    private var busy: Bool { model.opening || model.scanning || model.searching }
 
     var body: some View {
         HStack(spacing: 6) {
             ZStack {
                 if showProgress { ProgressView().controlSize(.small).scaleEffect(0.6) }
             }.frame(width: 12, height: 12)
-            Text(model.rebuilding ? "Indexing… \(model.total.formatted()) objects" : "\(model.total.formatted()) objects")
+            Text(model.opening ? "Opening saved index…" : model.rebuilding ? "Indexing… \(model.total.formatted()) objects" : "\(model.total.formatted()) objects")
             if model.inaccessible > 0 || showUnavailable {
                 Text("·")
                 Button {

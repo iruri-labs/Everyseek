@@ -14,12 +14,16 @@ private let fileEventsCallback: FSEventStreamCallback = { _, info, count, rawPat
     let watcher = Unmanaged<FileEvents>.fromOpaque(info).takeUnretainedValue()
     let paths = unsafeBitCast(rawPaths, to: NSArray.self)
     var batch = FileEventBatch(paths: [:], cursor: 0, reset: false)
+    let dropped = UInt32(kFSEventStreamEventFlagUserDropped | kFSEventStreamEventFlagKernelDropped)
     let deepFlags = UInt32(kFSEventStreamEventFlagMustScanSubDirs | kFSEventStreamEventFlagUserDropped |
                           kFSEventStreamEventFlagKernelDropped | kFSEventStreamEventFlagRootChanged |
                           kFSEventStreamEventFlagMount | kFSEventStreamEventFlagUnmount)
     for i in 0..<count {
         batch.cursor = max(batch.cursor, ids[i])
         if flags[i] & UInt32(kFSEventStreamEventFlagEventIdsWrapped) != 0 { batch.reset = true }
+        if flags[i] & dropped != 0 {
+            for root in watcher.roots { batch.paths[root] = true }
+        }
         if flags[i] & UInt32(kFSEventStreamEventFlagHistoryDone) != 0 { continue }
         guard let raw = paths[i] as? String else { continue }
         let path = FileEvents.canonicalPath(raw)
@@ -33,9 +37,13 @@ private let fileEventsCallback: FSEventStreamCallback = { _, info, count, rawPat
 final class FileEvents: @unchecked Sendable {
     private var stream: FSEventStreamRef?
     private let queue = DispatchQueue(label: "com.irurilabs.everythingmac.events")
+    fileprivate let roots: [String]
     private let receive: @Sendable (FileEventBatch) -> Void
 
-    init(receive: @escaping @Sendable (FileEventBatch) -> Void) { self.receive = receive }
+    init(roots: [String], receive: @escaping @Sendable (FileEventBatch) -> Void) {
+        self.roots = roots
+        self.receive = receive
+    }
     deinit { stop() }
     fileprivate func deliver(_ batch: FileEventBatch) { receive(batch) }
 
